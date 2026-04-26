@@ -1,105 +1,133 @@
 // filepath: src/components/BlogForm.jsx
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useAutosaveDraftMutation } from '../services/api';
+
+const DRAFT_STORAGE_KEY = 'blog-draft';
+const AUTOSAVE_DEBOUNCE_MS = 1500; // 1.5 seconds after user stops typing
 
 const BlogForm = ({ onSubmit, isSubmitting }) => {
-  const [title, setTitle] = useState('');
-  const [body, setBody] = useState('');
+  // Load initial state from localStorage draft (if exists)
+  const loadDraft = () => {
+    try {
+      const saved = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (saved) {
+        const draft = JSON.parse(saved);
+        return { title: draft.title || '', body: draft.body || '' };
+      }
+    } catch {
+      // Ignore corrupted localStorage data
+    }
+    return { title: '', body: '' };
+  };
+
+  const initialDraft = loadDraft();
+  const [title, setTitle] = useState(initialDraft.title);
+  const [body, setBody] = useState(initialDraft.body);
   const [lastSaved, setLastSaved] = useState(null);
   const [isDirty, setIsDirty] = useState(false);
-  
-  // Refs for tracking
-  const titleRef = useRef(title);
-  const bodyRef = useRef(body);
+  const [isTyping, setIsTyping] = useState(false);
+  const [submitSuccess, setSubmitSuccess] = useState(false);
+
+  // Ref for debounce timer
+  const debounceTimerRef = useRef(null);
   const isSubmittingRef = useRef(false);
-  const autosaveTimerRef = useRef(null);
-  
-  // RTK Query mutation for autosave
-  const [autosaveDraft, { isLoading: isAutosaving }] = useAutosaveDraftMutation();
 
-  // Update refs when state changes
+  // Keep submitting ref in sync
   useEffect(() => {
-    titleRef.current = title;
-    bodyRef.current = body;
-  }, [title, body]);
+    isSubmittingRef.current = isSubmitting;
+  }, [isSubmitting]);
 
-  // Track if form is dirty
-  useEffect(() => {
-    if (title || body) {
-      setIsDirty(true);
+  // Debounced autosave to localStorage
+  // This is called on every keystroke but only executes after AUTOSAVE_DEBOUNCE_MS of inactivity
+  const debouncedSave = useCallback((currentTitle, currentBody) => {
+    // Clear any pending save
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
     }
-  }, [title, body]);
 
-  // Debounced autosave function
-  const performAutosave = useCallback(() => {
-    const currentTitle = titleRef.current;
-    const currentBody = bodyRef.current;
-    
-    // Don't autosave if empty or if currently submitting
-    if (!currentTitle.trim() || !currentBody.trim() || isSubmittingRef.current) {
+    // Don't save if empty
+    if (!currentTitle.trim() && !currentBody.trim()) {
       return;
     }
 
-    // Perform autosave
-    autosaveDraft({
-      title: currentTitle,
-      body: currentBody,
-      savedAt: new Date().toISOString(),
-    })
-      .unwrap()
-      .then(() => {
+    // Set new debounced save
+    debounceTimerRef.current = setTimeout(() => {
+      if (isSubmittingRef.current) return;
+
+      try {
+        localStorage.setItem(
+          DRAFT_STORAGE_KEY,
+          JSON.stringify({
+            title: currentTitle,
+            body: currentBody,
+            savedAt: new Date().toISOString(),
+          })
+        );
         setLastSaved(new Date());
-      })
-      .catch((error) => {
-        console.error('Autosave failed:', error);
-      });
-  }, [autosaveDraft]);
-
-  // Set up autosave interval (every 3 seconds when form is dirty)
-  useEffect(() => {
-    if (isDirty && !isSubmitting) {
-      // Clear any existing timer
-      if (autosaveTimerRef.current) {
-        clearInterval(autosaveTimerRef.current);
+        setIsTyping(false);
+      } catch (error) {
+        console.error('Failed to save draft to localStorage:', error);
       }
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }, []);
 
-      // Set up new interval
-      autosaveTimerRef.current = setInterval(() => {
-        if (isDirty) {
-          performAutosave();
-        }
-      }, 3000);
+  // Cleanup debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
 
-      // Cleanup on unmount or when dirty changes
-      return () => {
-        if (autosaveTimerRef.current) {
-          clearInterval(autosaveTimerRef.current);
-        }
-      };
-    }
-  }, [isDirty, isSubmitting, performAutosave]);
+  // Handle input changes — trigger debounced save
+  const handleTitleChange = (e) => {
+    const newTitle = e.target.value;
+    setTitle(newTitle);
+    setIsDirty(true);
+    setIsTyping(true);
+    debouncedSave(newTitle, body);
+  };
+
+  const handleBodyChange = (e) => {
+    const newBody = e.target.value;
+    setBody(newBody);
+    setIsDirty(true);
+    setIsTyping(true);
+    debouncedSave(title, newBody);
+  };
 
   // Handle form submission
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    
+
     // Prevent duplicate submissions
     if (isSubmitting || !title.trim() || !body.trim()) {
       return;
     }
 
-    isSubmittingRef.current = true;
-    
-    onSubmit({ title: title.trim(), body: body.trim() });
-  };
+    // Cancel any pending autosave
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
 
-  // Handle input changes
-  const handleTitleChange = (e) => {
-    setTitle(e.target.value);
-  };
+    try {
+      await onSubmit({ title: title.trim(), body: body.trim() });
 
-  const handleBodyChange = (e) => {
-    setBody(e.target.value);
+      // Clear form on success
+      setTitle('');
+      setBody('');
+      setIsDirty(false);
+      setLastSaved(null);
+
+      // Clear draft from localStorage
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+
+      // Show success feedback
+      setSubmitSuccess(true);
+      setTimeout(() => setSubmitSuccess(false), 3000);
+    } catch (err) {
+      console.error('Submit failed:', err);
+    }
   };
 
   // Format last saved time
@@ -107,7 +135,7 @@ const BlogForm = ({ onSubmit, isSubmitting }) => {
     if (!lastSaved) return '';
     const now = new Date();
     const diff = Math.floor((now - lastSaved) / 1000);
-    
+
     if (diff < 60) return 'Just now';
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
     return lastSaved.toLocaleTimeString();
@@ -116,7 +144,13 @@ const BlogForm = ({ onSubmit, isSubmitting }) => {
   return (
     <div className="blog-form-container" style={styles.container}>
       <h2 style={styles.heading}>Create New Blog Post</h2>
-      
+
+      {submitSuccess && (
+        <div style={styles.successMessage}>
+          ✅ Blog post created successfully!
+        </div>
+      )}
+
       <form onSubmit={handleSubmit} style={styles.form}>
         <div style={styles.formGroup}>
           <label htmlFor="title" style={styles.label}>Title</label>
@@ -148,12 +182,11 @@ const BlogForm = ({ onSubmit, isSubmitting }) => {
 
         <div style={styles.formFooter}>
           <div style={styles.autosaveInfo}>
-            {isAutosaving && <span style={styles.saving}>Saving...</span>}
-            {!isAutosaving && lastSaved && (
-              <span style={styles.saved}>Draft saved {formatLastSaved()}</span>
-            )}
-            {isDirty && !lastSaved && !isAutosaving && (
+            {isTyping && (
               <span style={styles.unsaved}>Typing...</span>
+            )}
+            {!isTyping && lastSaved && (
+              <span style={styles.saved}>Draft saved {formatLastSaved()}</span>
             )}
           </div>
 
@@ -194,6 +227,16 @@ const styles = {
     fontSize: '20px',
     fontWeight: '600',
     color: '#1a1a1a',
+  },
+  successMessage: {
+    backgroundColor: '#d1fae5',
+    color: '#065f46',
+    padding: '12px 16px',
+    borderRadius: '8px',
+    marginBottom: '16px',
+    fontSize: '14px',
+    fontWeight: '500',
+    border: '1px solid #a7f3d0',
   },
   form: {
     display: 'flex',
@@ -240,9 +283,6 @@ const styles = {
   autosaveInfo: {
     fontSize: '12px',
     color: '#6b7280',
-  },
-  saving: {
-    color: '#f59e0b',
   },
   saved: {
     color: '#10b981',

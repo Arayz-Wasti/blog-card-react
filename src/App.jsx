@@ -1,5 +1,5 @@
 // filepath: src/App.jsx
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import { useGetPostsQuery, useAddPostMutation, useDeletePostMutation } from './services/api';
 import BlogCard from './components/BlogCard';
 import BlogForm from './components/BlogForm';
@@ -7,11 +7,8 @@ import BlogForm from './components/BlogForm';
 const App = () => {
   const [page, setPage] = useState(1);
   const limit = 10;
-  
-  // Track submitted posts to identify optimistic updates
-  const [submittedPosts, setSubmittedPosts] = useState(new Set());
 
-  // RTK Query hooks with optimized selectors
+  // RTK Query hooks
   const { 
     data, 
     error, 
@@ -30,20 +27,41 @@ const App = () => {
   const [addPost, { isLoading: isSubmitting }] = useAddPostMutation();
   const [deletePost] = useDeletePostMutation();
 
+  // Process posts: deduplicate, sort by createdAt desc, limit to 10
+  const processedPosts = useMemo(() => {
+    if (!data?.data) return [];
+
+    // 1. Deduplicate by ID (keep first occurrence)
+    const seenIds = new Set();
+    const unique = data.data.filter((post) => {
+      if (seenIds.has(post.id)) return false;
+      seenIds.add(post.id);
+      return true;
+    });
+
+    // 2. Sort: posts with createdAt first (newest first), then API posts by ID desc
+    const sorted = [...unique].sort((a, b) => {
+      // Both have createdAt → sort by date descending
+      if (a.createdAt && b.createdAt) {
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      }
+      // Only a has createdAt → a comes first (user-created posts on top)
+      if (a.createdAt && !b.createdAt) return -1;
+      // Only b has createdAt → b comes first
+      if (!a.createdAt && b.createdAt) return 1;
+      // Neither has createdAt → sort by ID descending (most recent API posts first)
+      return b.id - a.id;
+    });
+
+    // 3. Enforce 10-post display limit
+    return sorted.slice(0, 10);
+  }, [data]);
+
   // Handle form submission
   const handleSubmit = useCallback(async (postData) => {
-    try {
-      // Add to submitted posts set
-      setSubmittedPosts(prev => new Set([...prev, Date.now()]));
-      
-      await addPost(postData).unwrap();
-      
-      // Clear form is handled by the form component internally
-      // Show success message could be added here
-    } catch (err) {
-      console.error('Failed to create post:', err);
-      // Error handling is done via the mutation's error state
-    }
+    // addPost returns a promise — we await it so BlogForm can clear on success
+    const result = await addPost(postData).unwrap();
+    return result;
   }, [addPost]);
 
   // Handle delete
@@ -54,11 +72,6 @@ const App = () => {
       console.error('Failed to delete post:', err);
     }
   }, [deletePost]);
-
-  // Check if a post is optimistic (created in this session)
-  const isOptimisticPost = useCallback((post) => {
-    return submittedPosts.has(post.id) && post.id > Date.now() - 5000;
-  }, [submittedPosts]);
 
   // Pagination handlers
   const handleNextPage = () => setPage(prev => prev + 1);
@@ -99,22 +112,21 @@ const App = () => {
         )}
 
         {/* Blog List */}
-        {!isLoading && !error && data?.data && (
+        {!isLoading && !error && processedPosts.length > 0 && (
           <>
             <div style={styles.listHeader}>
               <span style={styles.postCount}>
-                Page {data.page} • {data.data.length} posts
+                Page {data?.page || page} • {processedPosts.length} posts
               </span>
               {isFetching && <span style={styles.refreshing}>Refreshing...</span>}
             </div>
 
             <div style={styles.cardList}>
-              {data.data.map((post) => (
+              {processedPosts.map((post) => (
                 <BlogCard
                   key={post.id}
                   post={post}
                   onDelete={handleDelete}
-                  isOptimistic={isOptimisticPost(post)}
                 />
               ))}
             </div>
@@ -134,10 +146,10 @@ const App = () => {
               <span style={styles.pageNumber}>Page {page}</span>
               <button
                 onClick={handleNextPage}
-                disabled={data.data.length < limit}
+                disabled={processedPosts.length < limit}
                 style={{
                   ...styles.pageButton,
-                  ...(data.data.length < limit ? styles.pageButtonDisabled : {}),
+                  ...(processedPosts.length < limit ? styles.pageButtonDisabled : {}),
                 }}
               >
                 Next
@@ -147,7 +159,7 @@ const App = () => {
         )}
 
         {/* Empty State */}
-        {!isLoading && !error && data?.data?.length === 0 && (
+        {!isLoading && !error && processedPosts.length === 0 && (
           <div style={styles.emptyContainer}>
             <p>No posts found. Create your first blog post above!</p>
           </div>
